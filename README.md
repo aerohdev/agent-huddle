@@ -1,5 +1,11 @@
 # Agent Huddle
 
+> **This is a fork** of [helloaiwithalex-oss/agent-huddle](https://github.com/helloaiwithalex-oss/agent-huddle). What's different:
+> - **Menu bar icon:** click it to show or hide the huddle, right-click to quit. The header's **×** hides instead of quitting.
+> - **Pops up on its own** when a session finishes or ends on a question for you, with a sound and a macOS notification.
+> - **Bots say what's going on:** hopping = working, blinking = waiting for your answer, still and solid = task done.
+> - **Light / dark / system** appearance, switched from the header.
+
 A small floating window for your Mac that shows every Claude Code session you have running as a little bot,
 and lets you answer their permission prompts and questions without hunting for the right tab.
 
@@ -34,7 +40,7 @@ You need:
 - **Claude Code** ([install guide](https://docs.claude.com/en/docs/claude-code/setup))
 
 ```bash
-git clone https://github.com/helloaiwithalex-oss/agent-huddle.git
+git clone https://github.com/aerohdev/agent-huddle.git
 cd agent-huddle
 ./install.sh
 ```
