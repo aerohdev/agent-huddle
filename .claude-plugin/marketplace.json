@@ -1,0 +1,5 @@
+{
+  "name": "agent-huddle",
+  "owner": { "name": "aerohdev" },
+  "plugins": [{ "name": "agent-huddle-pane", "source": "./pane" }]
+}

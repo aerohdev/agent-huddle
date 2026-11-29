@@ -7,8 +7,9 @@
 > - **Light / dark / system** appearance, switched from the header.
 > - **A pane beside the chat** in the Claude desktop app (a Claude Code mod in [`pane/`](pane)): the same bots as cards,
 >   click a name to jump to that session, Claude app chats included. While the pane is on screen, the floating
->   window steps aside. Turn it on by adding the folder to `env` in `~/.claude/settings.json`:
->   `"CLAUDE_CODE_PLUGIN_DIRS": "/path/to/agent-huddle/pane"`, then start a new session (`/huddle` reopens the pane).
+>   window steps aside. Install it from this folder, then run `/reload-plugins` in any open session
+>   (`/huddle` reopens the pane):
+>   `claude plugin marketplace add /path/to/agent-huddle && claude plugin install agent-huddle-pane@agent-huddle`
 
 A small floating window for your Mac that shows every Claude Code session you have running as a little bot,
 and lets you answer their permission prompts and questions without hunting for the right tab.
