@@ -4,8 +4,10 @@
 // Jump and close requests are dropped as files into ~/.agent-huddle/commands/, which the Agent Huddle
 // VS Code helper picks up (it owns the tabs). Build with ../build.sh.
 import Cocoa
+import Combine
 import Network
 import SwiftUI
+import UserNotifications
 
 // AGENT_HUDDLE_HOME: another state folder (the test harness runs its own copy there, apart from real sessions).
 // AGENT_HUDDLE_TEST=1: turns on the /test/* endpoints and mutes sounds. Both unset = normal widget.
@@ -16,10 +18,21 @@ let testMode = env["AGENT_HUDDLE_TEST"] == "1"
 let commandsDir = stateDir.appendingPathComponent("commands")  // jump/close requests for the VS Code helper
 let serverFile = stateDir.appendingPathComponent("server.json")
 
-let lime = Color(red: 0xd7 / 255, green: 1, blue: 0x3f / 255)
 func rgb(_ hex: Int) -> Color {
     Color(red: Double((hex >> 16) & 0xff) / 255, green: Double((hex >> 8) & 0xff) / 255, blue: Double(hex & 0xff) / 255)
 }
+func ns(_ hex: Int, _ a: CGFloat = 1) -> NSColor {
+    NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255, blue: CGFloat(hex & 0xff) / 255, alpha: a)
+}
+/// A color that follows the panel's appearance (light/dark, set from the header's theme button).
+func dyn(_ dark: NSColor, _ light: NSColor) -> Color {
+    Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light })
+}
+let lime = dyn(ns(0xd7ff3f), ns(0x6a9e00))
+let fg = dyn(.white, .black)  // text and hairlines; use with .opacity like the old .white
+let panelBg = dyn(ns(0x0d0d0d, 0.94), ns(0xf7f7f5, 0.96))
+let codeBg = dyn(.black.withAlphaComponent(0.45), .black.withAlphaComponent(0.05))
+let addGreen = dyn(ns(0x8ee59b), ns(0x1a7f37)), delRed = dyn(ns(0xff8a8a), ns(0xcf222e))
 let palette: [Color] = [rgb(0x4a86f7), rgb(0xff7aa8), rgb(0xffa64d), rgb(0x9b7bff), rgb(0x3fd6a6), rgb(0xffd23f)]
 
 // MARK: - Model
@@ -164,6 +177,14 @@ final class Store: ObservableObject {
     @Published var muted = UserDefaults.standard.bool(forKey: "muted") {
         didSet { UserDefaults.standard.set(muted, forKey: "muted") }
     }
+    /// "system", "light" or "dark"; the app delegate applies it to the panel's appearance.
+    @Published var theme = UserDefaults.standard.string(forKey: "theme") ?? "system" {
+        didSet { UserDefaults.standard.set(theme, forKey: "theme") }
+    }
+    /// Panel on screen; toggled by the menu bar icon and the header's ×, set again when a bot needs you or is done.
+    @Published var visible = !UserDefaults.standard.bool(forKey: "hidden") {
+        didSet { UserDefaults.standard.set(!visible, forKey: "hidden") }
+    }
     var held: [String: NWConnection] = [:]  // ask id -> the hook request waiting for your click
     @Published var openId: String?  // agent shown in the big live view
     @Published var pickedAction: String?  // action picked in that view (nil = follow the latest)
@@ -259,8 +280,15 @@ final class Store: ObservableObject {
             a.helpers = 0
             settle(&a, a.asks.map(\.id))
             if a.asks.isEmpty {
-                a.mood = .idle
-                a.detail = "done · waiting for you"
+                // a turn that ends on a question waits for your answer (blinks); anything else is just done
+                let last = e["last_assistant_message"] as? String ?? a.transcript.map(lastAssistantText) ?? ""
+                if endsWithQuestion(last) {
+                    a.mood = .needsYou
+                    a.detail = "asked you something · answer in \(a.appName)"
+                } else {
+                    a.mood = .idle
+                    a.detail = "done · waiting for you"
+                }
             }
         case "SessionEnd":
             settle(&a, a.asks.map(\.id))
@@ -271,8 +299,17 @@ final class Store: ObservableObject {
             break
         }
         agents[i] = a
-        if a.mood != before && a.mood == .needsYou && !muted && !testMode {
-            NSSound(named: "Glass")?.play()
+        let finished = event == "Stop" && before == .working && a.mood == .idle
+        let turnEnded = event == "Stop" && before == .working  // done, or ended on a question for you
+        if a.mood != before && a.mood == .needsYou || finished {
+            visible = true  // pop the huddle up so the bot can say so
+            if !muted && !testMode { NSSound(named: finished ? "Hero" : "Glass")?.play() }
+        }
+        if turnEnded && !testMode {  // macOS notification too (silent: the sound above already played)
+            let n = UNMutableNotificationContent()
+            n.title = finished ? "\(a.name) is done" : "\(a.name) asked you something"
+            n.body = a.cwd.isEmpty ? "Waiting for you" : "Waiting for you in \((a.cwd as NSString).lastPathComponent)"
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: a.id, content: n, trigger: nil))
         }
         return holdId
     }
@@ -556,6 +593,27 @@ func isPrompt(_ row: [String: Any], _ content: Any?) -> Bool {
     return !t.isEmpty && !t.hasPrefix("<")
 }
 
+/// The last text Claude wrote in a transcript (read from its last 256 KB).
+func lastAssistantText(_ path: String) -> String {
+    guard let fh = FileHandle(forReadingAtPath: path) else { return "" }
+    defer { try? fh.close() }
+    let size = (try? fh.seekToEnd()) ?? 0
+    try? fh.seek(toOffset: size > 262_144 ? size - 262_144 : 0)
+    for line in fh.readDataToEndOfFile().split(separator: 0x0a).reversed() {
+        guard let row = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any], row["type"] as? String == "assistant",
+              let parts = (row["message"] as? [String: Any])?["content"] as? [[String: Any]],
+              let text = parts.last(where: { $0["type"] as? String == "text" })?["text"] as? String else { continue }
+        return text
+    }
+    return ""
+}
+
+/// True when the message's last line is a question ("…, yes or no?", "**Which one?**").
+func endsWithQuestion(_ text: String) -> Bool {
+    let last = text.split(whereSeparator: \.isNewline).last { !$0.allSatisfy(\.isWhitespace) } ?? ""
+    return last.trimmingCharacters(in: CharacterSet(charactersIn: " *_`)\"'»“”")).hasSuffix("?")
+}
+
 func resultText(_ c: Any?) -> String {
     if let s = c as? String { return s }
     if let arr = c as? [[String: Any]] { return arr.compactMap { $0["text"] as? String }.joined(separator: "\n") }
@@ -816,24 +874,22 @@ func pose(_ mood: Mood, _ t: Double) -> Pose {
         var p = hop(2.0, 8)
         p.look = sin(t * 1.3) * 1.8
         return p
-    case .needsYou:
-        var p = hop(2.8, 11)
-        p.rot = sin(t * 9) * 7
-        return p
-    case .idle, .done:
+    case .needsYou, .idle:  // standing still: idle just sits there, needs-you blinks (drawn in Blob)
+        return Pose()
+    case .done:
         let b = sin(t * 1.6) * 0.035
         return Pose(lift: 0, sx: 1 + b, sy: 1 - b)
     }
 }
 
 // Cursor bots: each agent is a terminal block cursor with pixel eyes and two little legs.
-// Working = steps and types (code glyphs drift out), needs you = jumps with a lime outline + "?",
-// plan ready = "!" badge, idle = classic cursor blink, done = hollow outline, "– –" eyes, z.
+// Working = hops and types (code glyphs drift out), needs you = stands and blinks (solid ↔ outline) with a
+// lime outline + "?", idle (task finished) = solid and still, done (session closed) = hollow outline, "– –" eyes, z.
 let ink = rgb(0x0b0b0b)
 let glyphs = [">_", "{}", "01", "</>", "$", "=>", "fn", "[]"]
 
 // Drawn with one Canvas per frame (not ~15 stacked SwiftUI shapes): same look, a fraction of the CPU.
-// Frame rate by mood: moving bots 20 fps, idle/closed ones 5 fps (enough for the blink). All bots share one
+// Frame rate by mood: moving bots 20 fps, closed ones 5 fps, idle ones not at all (they stand still). All bots share one
 // clock, so the window redraws once per tick instead of once per bot.
 let clockStart = Date(timeIntervalSinceReferenceDate: 0)
 /// false while the panel can't be seen (covered, screen off): bots stop animating, so no CPU is spent.
@@ -847,7 +903,7 @@ struct Blob: View {
     @ObservedObject private var vis = visibility
 
     var body: some View {
-        TimelineView(.periodic(from: clockStart, by: !vis.on ? 3600 : mood == .working || mood == .needsYou ? 1.0 / 20 : 1.0 / 5)) { tl in
+        TimelineView(.periodic(from: clockStart, by: !vis.on || mood == .idle ? 3600 : mood == .working || mood == .needsYou ? 1.0 / 20 : 1.0 / 5)) { tl in
             let t = tl.date.timeIntervalSinceReferenceDate + seed
             // bigger than the bot's 52×52 box so the hop, "?" badge and z aren't clipped; the box sits in the middle
             Canvas { ctx, _ in ctx.translateBy(x: 10, y: 14); draw(&ctx, t, pose(mood, t)) }
@@ -861,8 +917,8 @@ struct Blob: View {
 
     func draw(_ ctx: inout GraphicsContext, _ t: Double, _ p: Pose) {
         let alert = mood == .needsYou
-        // idle: the cursor blinks (solid ↔ outline) once a second; done: always outline
-        let hollow = mood == .done || (mood == .idle && t.truncatingRemainder(dividingBy: 1.1) > 0.75)
+        // needs you: blinks (solid ↔ outline) twice a second; done: always outline; idle: solid, no blink
+        let hollow = mood == .done || (alert && t.truncatingRemainder(dividingBy: 0.5) > 0.25)
         let step = mood == .working ? sin(t * 10) : 0
         func rr(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ r: CGFloat) -> Path {
             Path(roundedRect: CGRect(x: x, y: y, width: w, height: h), cornerRadius: r, style: .continuous)
@@ -893,14 +949,14 @@ struct Blob: View {
         if hollow { b.stroke(block, with: .color(color), lineWidth: 2.2) } else { b.fill(block, with: .color(color)) }
         if alert { b.stroke(rr(10, 7, 32, 38, 5), with: .color(lime.opacity(0.6 + 0.4 * sin(t * 8))), lineWidth: 2) }
         // eyes
-        let blink = t.truncatingRemainder(dividingBy: 3.7) < 0.13
+        let blink = mood != .idle && t.truncatingRemainder(dividingBy: 3.7) < 0.13
         let ew: CGFloat, eh: CGFloat
         switch mood {
         case .done: (ew, eh) = (5.5, 1.8)  // asleep – –
         case .needsYou: (ew, eh) = (5, blink ? 1 : 6.5)  // wide
         default: (ew, eh) = (4, blink ? 1 : 5)
         }
-        let eye = Color(white: hollow ? 1 : 0.043).opacity(hollow ? 0.75 : 1)
+        let eye = hollow ? fg.opacity(0.75) : Color(white: 0.043)
         for side in [-1.0, 1.0] {
             let cx = 26 + p.look + side * (ew / 2 + 3)
             b.fill(rr(cx - ew / 2, 22 - eh / 2, ew, eh, mood == .done ? 0 : 1), with: .color(eye))
@@ -911,7 +967,7 @@ struct Blob: View {
         }
         if mood == .done {
             let z = (t * 0.6).truncatingRemainder(dividingBy: 1)
-            ctx.draw(Text("z").font(.system(size: 9 + z * 4, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.7 * (1 - z))),
+            ctx.draw(Text("z").font(.system(size: 9 + z * 4, weight: .bold, design: .monospaced)).foregroundColor(fg.opacity(0.7 * (1 - z))),
                      at: CGPoint(x: 43 + z * 5, y: 14 - z * 10))
         }
         if alert {
@@ -939,9 +995,9 @@ struct Pill: View {
     var body: some View {
         Button(action: action) {
             Text(title).font(.system(size: 11, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-                .foregroundColor(filled ? .black : .white)
+                .foregroundColor(filled ? .black : fg)
                 .padding(.horizontal, 10).padding(.vertical, 4)
-                .background(Capsule().fill(filled ? lime : Color.white.opacity(0.12)))
+                .background(Capsule().fill(filled ? lime : fg.opacity(0.12)))
         }
         .buttonStyle(.plain)
     }
@@ -958,13 +1014,13 @@ struct Row: View {
                 Blob(mood: a.mood, color: a.color, seed: a.seed)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
-                        Text(a.name).font(.system(size: 12, weight: .semibold)).foregroundColor(.white).lineLimit(1)
+                        Text(a.name).font(.system(size: 12, weight: .semibold)).foregroundColor(fg).lineLimit(1)
                         if a.helpers > 0 {
                             Text("+\(a.helpers)").font(.system(size: 9, weight: .bold)).foregroundColor(.black)
                                 .padding(.horizontal, 4).padding(.vertical, 1).background(Capsule().fill(a.color))
                         }
                     }
-                    Text(a.detail).font(.system(size: 11)).foregroundColor(.white.opacity(0.6)).lineLimit(2)
+                    Text(a.detail).font(.system(size: 11)).foregroundColor(fg.opacity(0.6)).lineLimit(2)
                     if let s = a.step { StepBar(step: s, color: a.color).padding(.top, 3) }
                 }
                 Spacer(minLength: 0)
@@ -972,7 +1028,7 @@ struct Row: View {
                     IconButton(symbol: "arrow.up.forward.app") { store.focus(a) }.help("Jump to this agent in \(a.appName)")
                     if armed {
                         Button { armed = false; store.close(a) } label: {
-                            Text("Close").font(.system(size: 9.5, weight: .bold)).foregroundColor(.white)
+                            Text("Close").font(.system(size: 9.5, weight: .bold)).foregroundColor(fg)
                                 .padding(.horizontal, 6).padding(.vertical, 2).background(Capsule().fill(rgb(0xe5484d)))
                         }
                         .buttonStyle(.plain).help(a.otherApp || a.desktop ? "Click again to remove it from the list" : "Click again to close this session in VS Code")
@@ -998,7 +1054,7 @@ struct Row: View {
                     Pill(title: "Deny") { store.answer(ask.id, "deny") }
                     Pill(title: "In " + a.appName) { store.answer(ask.id, nil); store.focus(a) }
                     if a.asks.count > 1 {
-                        Text("+\(a.asks.count - 1) more").font(.system(size: 10)).foregroundColor(.white.opacity(0.5))
+                        Text("+\(a.asks.count - 1) more").font(.system(size: 10)).foregroundColor(fg.opacity(0.5))
                     }
                 }
                 ForEach(Array(ask.suggestions.enumerated()), id: \.offset) { _, s in
@@ -1008,7 +1064,7 @@ struct Row: View {
             }
         }
         .padding(8)
-        .background(RoundedRectangle(cornerRadius: 11).fill(Color.white.opacity(a.mood == .needsYou ? 0.08 : 0.04)))
+        .background(RoundedRectangle(cornerRadius: 11).fill(fg.opacity(a.mood == .needsYou ? 0.08 : 0.04)))
     }
 }
 
@@ -1035,23 +1091,23 @@ struct QuestionCard: View {
                         Button { page = x.id } label: {
                             Text(x.header.isEmpty ? "Q\(x.id + 1)" : x.header.uppercased())
                                 .font(.system(size: 8.5, weight: .heavy)).lineLimit(1)
-                                .foregroundColor(done ? .black : .white.opacity(x.id == page ? 1 : 0.55))
+                                .foregroundColor(done ? .black : fg.opacity(x.id == page ? 1 : 0.55))
                                 .padding(.horizontal, 5).padding(.vertical, 2)
-                                .background(Capsule().fill(done ? lime : Color.white.opacity(x.id == page ? 0.18 : 0.07)))
+                                .background(Capsule().fill(done ? lime : fg.opacity(x.id == page ? 0.18 : 0.07)))
                                 .overlay(Capsule().stroke(x.id == page ? lime : .clear, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                     }
                     Spacer(minLength: 0)
-                    Text("\(page + 1) of \(ask.questions.count)").font(.system(size: 9)).foregroundColor(.white.opacity(0.45))
+                    Text("\(page + 1) of \(ask.questions.count)").font(.system(size: 9)).foregroundColor(fg.opacity(0.45))
                 }
             } else if !q.header.isEmpty {
                 Text(q.header.uppercased()).font(.system(size: 8.5, weight: .heavy)).foregroundColor(.black)
                     .padding(.horizontal, 5).padding(.vertical, 1.5).background(Capsule().fill(lime))
             }
-            Text(q.text).font(.system(size: 11, weight: .semibold)).foregroundColor(.white)
+            Text(q.text).font(.system(size: 11, weight: .semibold)).foregroundColor(fg)
                 .fixedSize(horizontal: false, vertical: true)
-            if q.multi { Text("pick any, then Next").font(.system(size: 9)).foregroundColor(.white.opacity(0.45)) }
+            if q.multi { Text("pick any, then Next").font(.system(size: 9)).foregroundColor(fg.opacity(0.45)) }
             ForEach(Array(q.options.enumerated()), id: \.offset) { _, o in option(q, o.label, o.desc) }
             HStack(spacing: 6) {
                 if page > 0 { Pill(title: "‹ Back") { page -= 1 } }
@@ -1070,11 +1126,11 @@ struct QuestionCard: View {
                     Pill(title: "Next ›", filled: !(picked[q.id] ?? []).isEmpty) { page += 1 }
                 }
                 Pill(title: "Type in \(appName)", action: inVSCode)
-                if more > 0 { Text("+\(more) more").font(.system(size: 10)).foregroundColor(.white.opacity(0.5)) }
+                if more > 0 { Text("+\(more) more").font(.system(size: 10)).foregroundColor(fg.opacity(0.5)) }
             }
         }
         .padding(7)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.07)))
+        .background(RoundedRectangle(cornerRadius: 7).fill(fg.opacity(0.07)))
         .animation(.easeOut(duration: 0.15), value: page)
     }
 
@@ -1091,19 +1147,19 @@ struct QuestionCard: View {
         } label: {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: on ? (q.multi ? "checkmark.square.fill" : "largecircle.fill.circle") : (q.multi ? "square" : "circle"))
-                    .font(.system(size: 11)).foregroundColor(on ? lime : .white.opacity(0.4)).padding(.top, 1)
+                    .font(.system(size: 11)).foregroundColor(on ? lime : fg.opacity(0.4)).padding(.top, 1)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(label).font(.system(size: 11, weight: .medium)).foregroundColor(.white)
+                    Text(label).font(.system(size: 11, weight: .medium)).foregroundColor(fg)
                         .fixedSize(horizontal: false, vertical: true)
                     if !desc.isEmpty {
-                        Text(desc).font(.system(size: 9.5)).foregroundColor(.white.opacity(0.5)).lineLimit(2)
+                        Text(desc).font(.system(size: 9.5)).foregroundColor(fg.opacity(0.5)).lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 6).padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 6).fill(on ? lime.opacity(0.12) : Color.white.opacity(0.04)))
+            .background(RoundedRectangle(cornerRadius: 6).fill(on ? lime.opacity(0.12) : fg.opacity(0.04)))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(on ? lime.opacity(0.7) : .clear, lineWidth: 1))
             .contentShape(Rectangle())
         }
@@ -1116,7 +1172,7 @@ struct AskBody: View {
     let ask: Ask
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(ask.text).font(.system(size: 10.5, weight: .semibold)).foregroundColor(.white.opacity(0.9)).lineLimit(2)
+            Text(ask.text).font(.system(size: 10.5, weight: .semibold)).foregroundColor(fg.opacity(0.9)).lineLimit(2)
             if !ask.code.isEmpty {
                 ScrollView(.vertical, showsIndicators: height >= 170) {
                     VStack(alignment: .leading, spacing: 1) {
@@ -1128,7 +1184,7 @@ struct AskBody: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(7).background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.07)))
+        .padding(7).background(RoundedRectangle(cornerRadius: 7).fill(fg.opacity(0.07)))
     }
 
     /// Wrapped lines at ~42 monospaced characters each; past 170 pt it scrolls.
@@ -1138,7 +1194,7 @@ struct AskBody: View {
     }
 
     func codeLine(_ l: CodeLine) -> some View {
-        let color: Color = l.kind == .add ? rgb(0x8ee59b) : l.kind == .del ? rgb(0xff8a8a) : l.kind == .dim ? .white.opacity(0.6) : .white.opacity(0.9)
+        let color: Color = l.kind == .add ? addGreen : l.kind == .del ? delRed : l.kind == .dim ? fg.opacity(0.6) : fg.opacity(0.9)
         let bg: Color = l.kind == .add ? rgb(0x2ea043).opacity(0.15) : l.kind == .del ? rgb(0xf85149).opacity(0.15) : .clear
         let mark = l.kind == .add ? "+ " : l.kind == .del ? "- " : ""
         return Text(mark + (l.text.isEmpty ? " " : l.text)).font(.system(size: 10.5, design: .monospaced)).foregroundColor(color)
@@ -1153,11 +1209,11 @@ struct StepBar: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
                 Text("\(step.n)/\(step.total)").font(.system(size: 10, weight: .bold, design: .rounded)).foregroundColor(lime)
-                Text(step.label).font(.system(size: 10)).foregroundColor(.white.opacity(0.7)).lineLimit(1)
+                Text(step.label).font(.system(size: 10)).foregroundColor(fg.opacity(0.7)).lineLimit(1)
             }
             GeometryReader { g in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.1))
+                    Capsule().fill(fg.opacity(0.1))
                     Capsule().fill(lime).frame(width: max(4, g.size.width * step.fraction))
                 }
             }
@@ -1174,12 +1230,12 @@ struct StateIcon: View {
         switch state {
         case .running:
             TimelineView(.animation) { tl in
-                Circle().trim(from: 0, to: 0.7).stroke(Color.white, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                Circle().trim(from: 0, to: 0.7).stroke(fg, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
                     .rotationEffect(.degrees(tl.date.timeIntervalSinceReferenceDate * 360))
             }
             .frame(width: 12, height: 12)
         case .done:
-            Image(systemName: "checkmark.circle.fill").font(.system(size: 12)).foregroundColor(.white.opacity(0.35))
+            Image(systemName: "checkmark.circle.fill").font(.system(size: 12)).foregroundColor(fg.opacity(0.35))
         case .failed:
             Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundColor(rgb(0xff6b6b))
         }
@@ -1203,19 +1259,19 @@ struct Detail: View {
         }
         .padding(10)
         .frame(width: 660, height: 360)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.04)))
+        .background(RoundedRectangle(cornerRadius: 12).fill(fg.opacity(0.04)))
     }
 
     var left: some View {
         VStack(alignment: .leading, spacing: 6) {
             Blob(mood: a.mood, color: a.color, seed: a.seed, size: 76).padding(.leading, -4)
-            Text(a.name).font(.system(size: 14, weight: .bold)).foregroundColor(.white).lineLimit(2)
-            Text(a.detail).font(.system(size: 11)).foregroundColor(.white.opacity(0.55)).lineLimit(2)
+            Text(a.name).font(.system(size: 14, weight: .bold)).foregroundColor(fg).lineLimit(2)
+            Text(a.detail).font(.system(size: 11)).foregroundColor(fg.opacity(0.55)).lineLimit(2)
             if let s = a.step { StepBar(step: s, color: a.color) }
             if let ask = a.asks.first, !ask.questions.isEmpty {
                 Pill(title: "Answer question", filled: true) { store.openId = nil }
             } else if let ask = a.asks.first {
-                Text(ask.text).font(.system(size: 9.5, design: .monospaced)).foregroundColor(.white.opacity(0.85)).lineLimit(3)
+                Text(ask.text).font(.system(size: 9.5, design: .monospaced)).foregroundColor(fg.opacity(0.85)).lineLimit(3)
                 HStack(spacing: 4) {
                     Pill(title: "Allow", filled: true) { store.answer(ask.id, "allow") }
                     Pill(title: "Deny") { store.answer(ask.id, "deny") }
@@ -1224,14 +1280,14 @@ struct Detail: View {
                     Pill(title: suggestionLabel(s, cwd: a.cwd)) { store.answer(ask.id, "allow", always: s) }
                 }
             }
-            Divider().background(Color.white.opacity(0.1)).padding(.vertical, 2)
+            Divider().background(fg.opacity(0.1)).padding(.vertical, 2)
             ForEach(a.actions.suffix(6).reversed()) { act in
                 Button { store.pickedAction = act.id } label: {
                     HStack(spacing: 7) {
                         StateIcon(state: act.state)
-                        Image(systemName: icon(act.tool)).font(.system(size: 10)).foregroundColor(.white.opacity(0.5)).frame(width: 12)
+                        Image(systemName: icon(act.tool)).font(.system(size: 10)).foregroundColor(fg.opacity(0.5)).frame(width: 12)
                         Text(act.title).font(.system(size: 11.5, weight: act.id == shown?.id ? .semibold : .regular))
-                            .foregroundColor(.white.opacity(act.id == shown?.id ? 1 : act.state == .running ? 0.9 : 0.5)).lineLimit(1)
+                            .foregroundColor(fg.opacity(act.id == shown?.id ? 1 : act.state == .running ? 0.9 : 0.5)).lineLimit(1)
                     }
                 }
                 .buttonStyle(.plain)
@@ -1250,14 +1306,14 @@ struct CodePane: View {
                 if let a = action {
                     HStack(spacing: 5) {
                         Image(systemName: icon(a.tool)).font(.system(size: 10)).foregroundColor(lime)
-                        Text(a.tool == "Bash" ? "Terminal" : a.title).font(.system(size: 11.5, design: .monospaced)).foregroundColor(.white.opacity(0.9)).lineLimit(1)
+                        Text(a.tool == "Bash" ? "Terminal" : a.title).font(.system(size: 11.5, design: .monospaced)).foregroundColor(fg.opacity(0.9)).lineLimit(1)
                     }
                     .padding(.horizontal, 9).padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.07)))
+                    .background(RoundedRectangle(cornerRadius: 7).fill(fg.opacity(0.07)))
                     Spacer()
-                    Text(a.path).font(.system(size: 10, design: .monospaced)).foregroundColor(.white.opacity(0.35)).lineLimit(1).truncationMode(.head)
+                    Text(a.path).font(.system(size: 10, design: .monospaced)).foregroundColor(fg.opacity(0.35)).lineLimit(1).truncationMode(.head)
                 } else {
-                    Text("Waiting for the first action…").font(.system(size: 11)).foregroundColor(.white.opacity(0.4))
+                    Text("Waiting for the first action…").font(.system(size: 11)).foregroundColor(fg.opacity(0.4))
                     Spacer()
                 }
             }
@@ -1278,7 +1334,7 @@ struct CodePane: View {
                 }
             }
         }
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.45)))
+        .background(RoundedRectangle(cornerRadius: 10).fill(codeBg))
     }
 
     /// What to show: the call (diff / command) then the result.
@@ -1302,11 +1358,11 @@ struct CodePane: View {
     func row(_ i: Int, _ line: CodeLine) -> some View {
         let color: Color = {
             switch line.kind {
-            case .add: return rgb(0x8ee59b)
-            case .del: return rgb(0xff8a8a)
+            case .add: return addGreen
+            case .del: return delRed
             case .cmd: return lime
-            case .dim: return .white.opacity(0.45)
-            case .plain: return .white.opacity(0.85)
+            case .dim: return fg.opacity(0.45)
+            case .plain: return fg.opacity(0.85)
             }
         }()
         let bg: Color = line.kind == .add ? rgb(0x2ea043).opacity(0.15) : line.kind == .del ? rgb(0xf85149).opacity(0.15) : .clear
@@ -1324,7 +1380,7 @@ struct IconButton: View {
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).foregroundColor(.white.opacity(0.6))
+            Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).foregroundColor(fg.opacity(0.6))
                 .frame(width: 18, height: 18)
         }
         .buttonStyle(.plain)
@@ -1350,8 +1406,8 @@ struct Root: View {
         Group {
             if store.collapsed { collapsed } else { expanded }
         }
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(white: 0.05).opacity(0.94)))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.1), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(panelBg))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(fg.opacity(0.1), lineWidth: 1))
         .fixedSize()
         .background(GeometryReader { g in Color.clear.preference(key: SizeKey.self, value: g.size) })
         .onPreferenceChange(SizeKey.self) { onSize($0) }
@@ -1368,16 +1424,19 @@ struct Root: View {
                 }
             } else {
                 Circle().fill(lime).frame(width: 6, height: 6)
-                Text("Agent Huddle").font(.system(size: 11, weight: .semibold)).foregroundColor(.white.opacity(0.85))
+                Text("Agent Huddle").font(.system(size: 11, weight: .semibold)).foregroundColor(fg.opacity(0.85))
                 if !store.shown.isEmpty {
-                    Text("\(store.shown.count)").font(.system(size: 10, weight: .medium)).foregroundColor(.white.opacity(0.45))
+                    Text("\(store.shown.count)").font(.system(size: 10, weight: .medium)).foregroundColor(fg.opacity(0.45))
                 }
             }
             Spacer()
             if let a = open { IconButton(symbol: "arrow.up.forward.app") { store.focus(a) }.help("Jump to this agent in \(a.appName)") }
             IconButton(symbol: store.muted ? "speaker.slash.fill" : "speaker.wave.2.fill") { store.muted.toggle() }
+            IconButton(symbol: ["light": "sun.max.fill", "dark": "moon.fill"][store.theme] ?? "circle.lefthalf.filled") {
+                store.theme = ["system": "light", "light": "dark"][store.theme] ?? "system"
+            }.help("Appearance: \(store.theme) (click to switch)")
             IconButton(symbol: "chevron.up") { store.collapsed = true }
-            IconButton(symbol: "xmark") { NSApp.terminate(nil) }
+            IconButton(symbol: "xmark") { store.visible = false }.help("Hide (open again from the menu bar)")
         }
         .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 6)
         .background(DragHandle())
@@ -1403,7 +1462,7 @@ struct Root: View {
             if store.shown.isEmpty {
                 HStack(spacing: 8) {
                     Blob(mood: .idle, color: Color(white: 0.5), seed: 0)
-                    Text("No agents running").font(.system(size: 11)).foregroundColor(.white.opacity(0.5))
+                    Text("No agents running").font(.system(size: 11)).foregroundColor(fg.opacity(0.5))
                     Spacer()
                 }
                 .padding(.horizontal, 8)
@@ -1447,13 +1506,41 @@ struct Root: View {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     let store = Store()
     var panel: NSPanel!
     var server: Server!
     var timer: Timer?
     var tailTimer: Timer?
     var signals: [DispatchSourceSignal] = []
+    var status: NSStatusItem!
+    var subs: [AnyCancellable] = []
+
+    @objc func statusClicked() {
+        let e = NSApp.currentEvent
+        if e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true {
+            let menu = NSMenu()
+            menu.addItem(withTitle: store.visible ? "Hide Huddle" : "Show Huddle", action: #selector(toggle), keyEquivalent: "").target = self
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "Quit Agent Huddle", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            status.menu = menu
+            status.button?.performClick(nil)
+            status.menu = nil  // so the next left click toggles again
+        } else {
+            toggle()
+        }
+    }
+
+    @objc func toggle() { store.visible.toggle() }
+
+    // Show banners even while the app counts as active, and open the huddle when one is clicked.
+    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) { done([.banner]) }
+    func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        store.visible = true
+        done()
+    }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 80),
@@ -1469,7 +1556,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.delegate = self
         panel.contentView = NSHostingView(rootView: Root(store: store) { [weak self] size in self?.fit(size) })
         placeAtStart()
-        panel.orderFrontRegardless()
+        if !testMode {  // first launch asks once whether Agent Huddle may send notifications
+            UNUserNotificationCenter.current().delegate = self
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
+        }
+
+        // Menu bar icon: click shows/hides the huddle, right-click (or ⌃-click) opens a menu with Quit.
+        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        status.button?.image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
+            let body = NSBezierPath(roundedRect: NSRect(x: 4, y: 2, width: 10, height: 12), xRadius: 2, yRadius: 2)
+            body.append(NSBezierPath(rect: NSRect(x: 5.5, y: 14, width: 1.5, height: 3)))  // legs
+            body.append(NSBezierPath(rect: NSRect(x: 11, y: 14, width: 1.5, height: 3)))
+            NSColor.black.setFill(); body.fill()
+            NSGraphicsContext.current?.compositingOperation = .clear  // eyes cut out
+            NSBezierPath(rect: NSRect(x: 6.5, y: 5.5, width: 1.6, height: 3)).fill()
+            NSBezierPath(rect: NSRect(x: 9.9, y: 5.5, width: 1.6, height: 3)).fill()
+            return true
+        }
+        status.button?.image?.isTemplate = true
+        status.button?.toolTip = "Agent Huddle"
+        status.button?.target = self
+        status.button?.action = #selector(statusClicked)
+        status.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+
+        subs.append(store.$visible.removeDuplicates().sink { [weak self] on in
+            guard let p = self?.panel else { return }
+            if on { p.orderFrontRegardless() } else { p.orderOut(nil) }
+        })
+        subs.append(store.$theme.sink { [weak self] t in
+            self?.panel.appearance = t == "light" ? NSAppearance(named: .aqua) : t == "dark" ? NSAppearance(named: .darkAqua) : nil
+        })
 
         server = Server(store: store)
         do { try server.start() } catch { NSLog("agent-huddle: server failed: \(error)"); NSApp.terminate(nil) }

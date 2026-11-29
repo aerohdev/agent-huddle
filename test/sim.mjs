@@ -312,6 +312,11 @@ S["session lifecycle"] = async () => {
   await fire(s, "Stop", { last_assistant_message: "All done." });
   a = await agent(s);
   check("session lifecycle", "Stop → helpers reset", a?.helpers === 0, `mood ${a?.mood}`);
+  check("session lifecycle", "Stop with a plain answer → idle (still, solid)", a?.mood === "idle", `mood ${a?.mood}`);
+  await fire(s, "UserPromptSubmit", { prompt: "go on" });
+  await fire(s, "Stop", { last_assistant_message: "Fixed it.\n\nKam sie an, **ja oder nein?**" });
+  a = await agent(s);
+  check("session lifecycle", "Stop ending on a question → needs you (blinks)", a?.mood === "needsYou", `mood ${a?.mood}`);
   await fire(s, "SessionEnd", { reason: "prompt_input_exit" });
   a = await agent(s);
   check("session lifecycle", "SessionEnd → shown as closed", a?.ended && a?.mood === "done");
