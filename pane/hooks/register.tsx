@@ -120,10 +120,12 @@ export const register: Register = on => {
               )}
             </Box>
             <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0} gap={0}>
-              {/* both lines are buttons: the app pads a button's text, so a plain Text below wouldn't line up */}
-              <Button key={`go-${b.id}`} label={`${b.name} ↗`} plain
-                onPress={() => void widget($, '/pane/focus', { id: b.id })} />
-              <Button key={`detail-${b.id}`} label={b.detail} plain dimColor
+              <Text weight="semibold" maxLines={2} wrap="truncate-end">{b.name}</Text>
+              <Text dimColor size="footnote" maxLines={2} wrap="truncate-end">{b.detail}</Text>
+            </Box>
+            {/* one fixed label on every card, so the button is the same width everywhere and nothing shifts */}
+            <Box flexShrink={0}>
+              <Button key={`go-${b.id}`} label="Open ↗" variant="secondary"
                 onPress={() => void widget($, '/pane/focus', { id: b.id })} />
             </Box>
           </Box>

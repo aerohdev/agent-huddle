@@ -31,8 +31,8 @@ test('lists the bots, each with a jump button', async ($, on) => {
   on('state.get', () => ({ value: { value: { shape: 'huddle-1', value: { bots, offline: false } }, version: 1 } }))
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Button', key: 'go-a' }))).toBeTruthy()
-    expect(await ui.find({ type: 'Button', key: 'detail-b' })).toBeTruthy()
+    expect((await ui.find({ type: 'Text', text: /asked you something/ }))?.text).toBe('asked you something')
+    expect((await ui.find({ type: 'Text', text: /waiting for you/ }))?.text).toContain('done · waiting for you')
     expect(await ui.find({ type: 'Button', key: 'go-a' })).toBeTruthy()
     expect(await ui.find({ type: 'Button', key: 'go-b' })).toBeTruthy()
     await ui.unmount()
