@@ -5,6 +5,10 @@
 > - **Pops up on its own** when a session finishes or ends on a question for you, with a sound and a macOS notification.
 > - **Bots say what's going on:** hopping = working, blinking = waiting for your answer, still and solid = task done.
 > - **Light / dark / system** appearance, switched from the header.
+> - **A pane beside the chat** in the Claude desktop app (a Claude Code mod in [`pane/`](pane)): the same bots as cards,
+>   click a name to jump to that session, Claude app chats included. While the pane is on screen, the floating
+>   window steps aside. Turn it on by adding the folder to `env` in `~/.claude/settings.json`:
+>   `"CLAUDE_CODE_PLUGIN_DIRS": "/path/to/agent-huddle/pane"`, then start a new session (`/huddle` reopens the pane).
 
 A small floating window for your Mac that shows every Claude Code session you have running as a little bot,
 and lets you answer their permission prompts and questions without hunting for the right tab.

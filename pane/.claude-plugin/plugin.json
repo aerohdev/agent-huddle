@@ -1,0 +1,6 @@
+{
+  "name": "agent-huddle-pane",
+  "version": "0.1.0",
+  "description": "Agent Huddle as a pane beside the chat: every Claude Code session as a bot",
+  "types": "./types/index.d.ts"
+}

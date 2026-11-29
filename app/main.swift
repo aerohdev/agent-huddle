@@ -33,7 +33,8 @@ let fg = dyn(.white, .black)  // text and hairlines; use with .opacity like the 
 let panelBg = dyn(ns(0x0d0d0d, 0.94), ns(0xf7f7f5, 0.96))
 let codeBg = dyn(.black.withAlphaComponent(0.45), .black.withAlphaComponent(0.05))
 let addGreen = dyn(ns(0x8ee59b), ns(0x1a7f37)), delRed = dyn(ns(0xff8a8a), ns(0xcf222e))
-let palette: [Color] = [rgb(0x4a86f7), rgb(0xff7aa8), rgb(0xffa64d), rgb(0x9b7bff), rgb(0x3fd6a6), rgb(0xffd23f)]
+let paletteHex = [0x4a86f7, 0xff7aa8, 0xffa64d, 0x9b7bff, 0x3fd6a6, 0xffd23f]
+let palette: [Color] = paletteHex.map(rgb)
 
 // MARK: - Model
 
@@ -112,11 +113,13 @@ struct Agent: Identifiable {
     var mood: Mood = .idle
     var detail = "starting up"
     var color: Color
+    var hex = 0  // the same color for the Claude app pane (mod)
     var seed = Double.random(in: 0...10)
     var claudePid = 0
     var claudePpid = 0
     var panel = false  // VS Code chat panel session (no terminal to type "go" into)
-    var desktop = false  // Claude desktop app session (jump = bring the app forward; × just clears the row)
+    var desktop = false  // Claude desktop app session (jump = open its chat; × just clears the row)
+    var hostId = ""  // the desktop app's own id for the chat (local_…), from CLAUDE_CODE_HOST_SESSION_ID
     var appId = ""  // the app the session runs in (Terminal, iTerm, VS Code…), from the hook's environment
     /// Runs outside VS Code and the desktop app (Terminal, iTerm…): ↗ brings that app forward, × clears the row.
     var otherApp: Bool { !desktop && !panel && !appId.isEmpty && appId != "com.microsoft.VSCode" }
@@ -185,6 +188,8 @@ final class Store: ObservableObject {
     @Published var visible = !UserDefaults.standard.bool(forKey: "hidden") {
         didSet { UserDefaults.standard.set(!visible, forKey: "hidden") }
     }
+    /// Last time the Claude app pane said it is on screen; while it is fresh and the app is in front, the panel hides.
+    var paneSeenAt = Date.distantPast
     var held: [String: NWConnection] = [:]  // ask id -> the hook request waiting for your click
     @Published var openId: String?  // agent shown in the big live view
     @Published var pickedAction: String?  // action picked in that view (nil = follow the latest)
@@ -202,7 +207,7 @@ final class Store: ObservableObject {
 
     private func index(_ sid: String) -> Int {
         if let i = agents.firstIndex(where: { $0.id == sid }) { return i }
-        agents.append(Agent(id: sid, color: palette[nextColor % palette.count]))
+        agents.append(Agent(id: sid, color: palette[nextColor % palette.count], hex: paletteHex[nextColor % palette.count]))
         nextColor += 1
         return agents.count - 1
     }
@@ -221,6 +226,7 @@ final class Store: ObservableObject {
         if let p = e["claude_ppid"] as? Int, p > 0 { a.claudePpid = p }
         if let p = e["panel"] as? Bool { a.panel = p }
         if let p = e["desktop"] as? Bool { a.desktop = p }
+        if let p = e["host_session_id"] as? String, p.range(of: #"^local_[A-Za-z0-9-]{1,100}$"#, options: .regularExpression) != nil { a.hostId = p }
         if let p = e["app_id"] as? String, !p.isEmpty { a.appId = p }
         if let p = e["transcript_path"] as? String, !p.isEmpty { a.transcript = p }
         if let p = e["cwd"] as? String, !p.isEmpty, a.cwd.isEmpty { a.cwd = p }
@@ -370,7 +376,12 @@ final class Store: ObservableObject {
     }
 
     func focus(_ a: Agent) {
-        if a.desktop { bringAppForward("com.anthropic.claudefordesktop"); return }
+        if a.desktop {
+            // the app's own deep link (what its menu bar menu uses to reopen a chat); undocumented, so fall back to
+            // just bringing the app forward when there's no id or the link doesn't open
+            if !a.hostId.isEmpty, let url = URL(string: "claude://code/continue?session=\(a.hostId)"), NSWorkspace.shared.open(url) { return }
+            bringAppForward("com.anthropic.claudefordesktop"); return
+        }
         if a.otherApp { bringAppForward(a.appId); return }
         // Chat-panel tabs: the helper extension opens the session by id through the Claude extension's
         // own command (reveals its tab, or reopens it), so VS Code never asks "allow extension to open URI?".
@@ -466,6 +477,16 @@ extension Store {
     /// "state": every agent with its mood and asks. "answer": clicks a button on an ask, as you would:
     /// {session_id, index (which ask, default 0), decision "allow"/"deny"/"vscode", always (suggestion index),
     ///  answers {question: label}}.
+    /// The bots as the Claude app pane draws them, in the panel's order.
+    func paneState() -> String {
+        let list: [[String: Any]] = shown.map { a in
+            ["id": a.id, "name": a.name, "mood": "\(a.mood)", "detail": a.detail, "color": String(format: "#%06x", a.hex),
+             "app": a.appName, "desktop": a.desktop]
+        }
+        let data = (try? JSONSerialization.data(withJSONObject: ["agents": list])) ?? Data()
+        return String(data: data, encoding: .utf8) ?? "{}"
+    }
+
     func testCommand(_ cmd: String, _ body: [String: Any]) -> String {
         if cmd == "answer" {
             guard let sid = body["session_id"] as? String, let a = agents.first(where: { $0.id == sid }) else { return #"{"ok":false,"why":"no agent"}"# }
@@ -837,6 +858,19 @@ final class Server {
         if testMode, lower.hasPrefix("post /test/"), lower.contains("authorization: bearer \(token.lowercased())") {
             Server.reply(c, store.testCommand(lower.hasPrefix("post /test/answer ") ? "answer" : "state",
                                               (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]))
+            return
+        }
+        // The Claude app pane (mod in pane/): reads the bots, jumps to a session. Same token as the hook.
+        if lower.contains("authorization: bearer \(token.lowercased())"),
+           lower.hasPrefix("post /pane/state ") || lower.hasPrefix("post /pane/focus ") {
+            let b = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            if lower.hasPrefix("post /pane/focus ") {
+                if let id = b["id"] as? String, let a = store.agents.first(where: { $0.id == id }) { store.focus(a) }
+                Server.reply(c, "{}")
+            } else {
+                if b["shown"] as? Bool == true { store.paneSeenAt = Date() }
+                Server.reply(c, store.paneState())
+            }
             return
         }
         guard lower.hasPrefix("post /event "), lower.contains("authorization: bearer \(token.lowercased())"),
@@ -1533,6 +1567,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
     @objc func toggle() { store.visible.toggle() }
 
+    /// Shown when wanted, except while the Claude app is in front showing the Agent Huddle pane (no double huddle).
+    func applyVisibility(_ wanted: Bool? = nil) {
+        let paneUp = Date().timeIntervalSince(store.paneSeenAt) < 4
+            && NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.anthropic.claudefordesktop"
+        let on = (wanted ?? store.visible) && !paneUp
+        if on != panel.isVisible { if on { panel.orderFrontRegardless() } else { panel.orderOut(nil) } }
+    }
+
     // Show banners even while the app counts as active, and open the huddle when one is clicked.
     func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification,
                                 withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) { done([.banner]) }
@@ -1579,10 +1621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         status.button?.action = #selector(statusClicked)
         status.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
-        subs.append(store.$visible.removeDuplicates().sink { [weak self] on in
-            guard let p = self?.panel else { return }
-            if on { p.orderFrontRegardless() } else { p.orderOut(nil) }
-        })
+        subs.append(store.$visible.sink { [weak self] on in self?.applyVisibility(on) })
         subs.append(store.$theme.sink { [weak self] t in
             self?.panel.appearance = t == "light" ? NSAppearance(named: .aqua) : t == "dark" ? NSAppearance(named: .darkAqua) : nil
         })
@@ -1590,7 +1629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         server = Server(store: store)
         do { try server.start() } catch { NSLog("agent-huddle: server failed: \(error)"); NSApp.terminate(nil) }
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.store.tidy() }
-        tailTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.store.pollTranscripts() }
+        tailTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.store.pollTranscripts(); self?.applyVisibility() }
 
         for sig in [SIGTERM, SIGINT] {  // launchd stops us with SIGTERM: clean up server.json first
             signal(sig, SIG_IGN)

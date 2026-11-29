@@ -71,6 +71,8 @@ async function main() {
   const extra = findClaude();
   // The app the session runs in (com.apple.Terminal, com.googlecode.iterm2, com.microsoft.VSCode…): ↗ brings it forward
   if (process.env.__CFBundleIdentifier) extra.app_id = process.env.__CFBundleIdentifier;
+  // Claude desktop app chats: the app's own id for the chat (local_…), so ↗ can open exactly that chat
+  if (process.env.CLAUDE_CODE_HOST_SESSION_ID) extra.host_session_id = process.env.CLAUDE_CODE_HOST_SESSION_ID;
   // Debug log: on while ~/.agent-huddle/log-events exists (touch it / rm it). One line per event, no tool input;
   // the last permission request is kept in full (last-permission.json), readable only by you.
   const logging = fs.existsSync(path.join(HOME_DIR, "log-events"));
