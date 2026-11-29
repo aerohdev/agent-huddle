@@ -120,9 +120,11 @@ export const register: Register = on => {
               )}
             </Box>
             <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0} gap={0}>
+              {/* both lines are buttons: the app pads a button's text, so a plain Text below wouldn't line up */}
               <Button key={`go-${b.id}`} label={`${b.name} ↗`} plain
                 onPress={() => void widget($, '/pane/focus', { id: b.id })} />
-              <Text dimColor size="footnote" maxLines={2} wrap="truncate-end">{b.detail}</Text>
+              <Button key={`detail-${b.id}`} label={b.detail} plain dimColor
+                onPress={() => void widget($, '/pane/focus', { id: b.id })} />
             </Box>
           </Box>
         ))}
