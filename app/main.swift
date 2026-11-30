@@ -1421,11 +1421,6 @@ struct IconButton: View {
     }
 }
 
-struct SizeKey: PreferenceKey {
-    static var defaultValue = CGSize.zero
-    static func reduce(value: inout CGSize, nextValue: () -> CGSize) { value = nextValue() }
-}
-
 struct RowsKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
@@ -1434,7 +1429,6 @@ struct RowsKey: PreferenceKey {
 struct Root: View {
     @State private var rowsHeight: CGFloat = 0
     @ObservedObject var store: Store
-    let onSize: (CGSize) -> Void
 
     var body: some View {
         Group {
@@ -1443,8 +1437,6 @@ struct Root: View {
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(panelBg))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(fg.opacity(0.1), lineWidth: 1))
         .fixedSize()
-        .background(GeometryReader { g in Color.clear.preference(key: SizeKey.self, value: g.size) })
-        .onPreferenceChange(SizeKey.self) { onSize($0) }
     }
 
     var header: some View {
@@ -1455,6 +1447,17 @@ struct Root: View {
                     Blob(mood: a.mood, color: a.color, seed: a.seed, size: 24)
                         .opacity(a.id == store.openId ? 1 : 0.55)
                         .onTapGesture { store.pickedAction = nil; store.openId = a.id }
+                }
+            } else if store.collapsed {  // one row: the bots stand where the title is, the buttons stay put
+                if store.shown.isEmpty { Blob(mood: .idle, color: Color(white: 0.5), seed: 0, size: 24) }
+                HStack(spacing: 2) {
+                    ForEach(store.shown.prefix(5)) { a in
+                        Blob(mood: a.mood, color: a.color, seed: a.seed, size: 24)
+                            .onTapGesture { store.pickedAction = nil; store.openId = a.id; store.collapsed = false }
+                    }
+                }
+                if store.shown.count > 5 {
+                    Text("+\(store.shown.count - 5)").font(.system(size: 10, weight: .medium)).foregroundColor(fg.opacity(0.45))
                 }
             } else {
                 Circle().fill(lime).frame(width: 6, height: 6)
@@ -1469,7 +1472,11 @@ struct Root: View {
             IconButton(symbol: ["light": "sun.max.fill", "dark": "moon.fill"][store.theme] ?? "circle.lefthalf.filled") {
                 store.theme = ["system": "light", "light": "dark"][store.theme] ?? "system"
             }.help("Appearance: \(store.theme) (click to switch)")
-            IconButton(symbol: "chevron.up") { store.collapsed = true }
+            if store.needsYouCount > 0 && store.collapsed {  // the list puts them first; the row may not show them all
+                Text("\(store.needsYouCount)").font(.system(size: 10, weight: .heavy)).foregroundColor(.black)
+                    .frame(width: 16, height: 16).background(Circle().fill(lime))
+            }
+            IconButton(symbol: store.collapsed ? "chevron.down" : "chevron.up") { store.collapsed.toggle() }
             IconButton(symbol: "xmark") { store.visible = false }.help("Hide (open again from the menu bar)")
         }
         .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 6)
@@ -1518,23 +1525,9 @@ struct Root: View {
 
     var maxRows: CGFloat { ((NSScreen.main?.visibleFrame.height ?? 900) * 0.85) - 60 }
 
+    /// Just the header, with the bots in place of the title: one low row (fits beside the Dock), ⌄/⌃ where it always is.
     var collapsed: some View {
-        HStack(spacing: 2) {
-            if store.shown.isEmpty {
-                Blob(mood: .idle, color: Color(white: 0.5), seed: 0, size: 30)
-            }
-            ForEach(store.shown) { a in
-                Blob(mood: a.mood, color: a.color, seed: a.seed, size: 30)
-                    .onTapGesture { store.pickedAction = nil; store.openId = a.id; store.collapsed = false }
-            }
-            if store.needsYouCount > 0 {
-                Text("\(store.needsYouCount)").font(.system(size: 10, weight: .heavy)).foregroundColor(.black)
-                    .frame(width: 16, height: 16).background(Circle().fill(lime))
-            }
-            IconButton(symbol: "chevron.down") { store.collapsed = false }
-        }
-        .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 4)
-        .background(DragHandle())
+        header.padding(.horizontal, 6).frame(width: 300)
     }
 }
 
@@ -1596,7 +1589,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         panel.isMovableByWindowBackground = true
         panel.becomesKeyOnlyIfNeeded = true
         panel.delegate = self
-        panel.contentView = NSHostingView(rootView: Root(store: store) { [weak self] size in self?.fit(size) })
+        panel.contentView = NSHostingView(rootView: Root(store: store))  // sizes the window to the content
         placeAtStart()
         if !testMode {  // first launch asks once whether Agent Huddle may send notifications
             UNUserNotificationCenter.current().delegate = self
@@ -1686,18 +1679,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         panel.setFrame(f, display: false)
     }
 
-    /// Resize to the content, keeping the top edge and (on the right half of the screen) the right edge fixed.
-    func fit(_ size: CGSize) {
-        guard size.width > 0, size.height > 0, let panel else { return }
+    /// The frame before the hosting view's last resize (which always keeps the top edge).
+    private var settled = NSRect.zero
+
+    /// After the content changed size: nearer the bottom of the screen the bottom edge stays put (opens upwards, so a
+    /// bar beside the Dock opens onto the screen), nearer the top the top edge; on the right half the right edge.
+    /// Kept inside the screen (the full frame, so the bar can still sit beside the Dock).
+    func windowDidResize(_ note: Notification) {
         var f = panel.frame
-        let screenMid = (panel.screen ?? NSScreen.main)?.frame.midX ?? 0
-        let anchorRight = f.midX > screenMid
-        let top = f.maxY, right = f.maxX
-        f.size = size
-        f.origin.y = top - size.height
-        if anchorRight { f.origin.x = right - size.width }
-        panel.setFrame(f, display: true)
-        panel.invalidateShadow()
+        let old = settled
+        defer { settled = panel.frame; panel.invalidateShadow() }
+        guard old.size != f.size, let screen = (panel.screen ?? NSScreen.main)?.frame else { return }
+        if old != .zero {  // the first sizing after start keeps the saved top-right corner
+            f.origin.y = old.minY - screen.minY < screen.maxY - old.maxY ? old.minY : old.maxY - f.height
+            f.origin.x = old.midX > screen.midX ? old.maxX - f.width : old.minX
+        }
+        f.origin.y = min(max(f.origin.y, screen.minY), screen.maxY - f.height)
+        f.origin.x = min(max(f.origin.x, screen.minX), screen.maxX - f.width)
+        if f != panel.frame { panel.setFrame(f, display: true) }
     }
 
     func windowDidChangeOcclusionState(_ note: Notification) {
@@ -1705,6 +1704,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     func windowDidMove(_ note: Notification) {
+        if panel.frame.size == settled.size { settled = panel.frame }  // dragged (a resize's own move is handled above)
         if !testMode { UserDefaults.standard.set(NSStringFromPoint(NSPoint(x: panel.frame.maxX, y: panel.frame.maxY)), forKey: "corner") }
     }
 }
